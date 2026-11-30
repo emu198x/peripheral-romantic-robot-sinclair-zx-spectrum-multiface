@@ -462,6 +462,29 @@ mod tests {
     }
 
     #[test]
+    fn a_multiface_128_copies_only_writes_that_decode_as_7ffd() {
+        let mut mf = attached(MultifaceModel::M128);
+        freeze(&mut mf);
+        mf.observe_io_write(0x7FFD, 0x08);
+        // A15 high (the AY's $FFFD) or A1 high (the ULA's $FE) is not $7FFD.
+        mf.observe_io_write(0xFFFD, 0x00);
+        mf.observe_io_write(0x00FE, 0x00);
+        assert_eq!(mf.read(0x00BF), 0xFF, "the shown screen is still 7");
+    }
+
+    #[test]
+    fn a_multiface_3_copies_only_the_paging_ports() {
+        let mut mf = attached(MultifaceModel::Three);
+        mf.observe_io_write(0x7FFD, 0x07);
+        // The AY's $FFFD and $BFFD and the ULA's $FE are not paging writes.
+        mf.observe_io_write(0xFFFD, 0x0E);
+        mf.observe_io_write(0xBFFD, 0x0E);
+        mf.observe_io_write(0x00FE, 0x0E);
+        freeze(&mut mf);
+        assert_eq!(mf.read(0x7F3F), 0xF7);
+    }
+
+    #[test]
     fn a_multiface_3_pages_the_other_way_round() {
         let mut mf = attached(MultifaceModel::Three);
         freeze(&mut mf);
