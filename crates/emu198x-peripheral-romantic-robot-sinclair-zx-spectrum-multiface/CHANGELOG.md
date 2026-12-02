@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-02
+
+### Changed
+
+- Released from its own repository, [emu198x/peripheral-romantic-robot-sinclair-zx-spectrum-multiface](https://github.com/emu198x/peripheral-romantic-robot-sinclair-zx-spectrum-multiface), with its history. Since 0.1.0 only tests and internal refactors changed; behaviour is the same.
+
 ## 0.1.0
 
 ### Added
