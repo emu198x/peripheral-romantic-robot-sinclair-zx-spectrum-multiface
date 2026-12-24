@@ -13,41 +13,56 @@
 //!
 //! # Ports
 //!
-//! Both models answer on a partially decoded port, mask `$0072`, value
-//! `$0032`: A6 low, A5, A4 and A1 high. A7 chooses the action.
+//! Each model decodes part of the port address. A7 is left out of the
+//! decode and chooses the action.
 //!
-//! | Model | `IN` with A7 high (`$BF`) | `IN` with A7 low (`$3F`) |
-//! |---|---|---|
-//! | 128 | page in, when enabled | page out |
-//! | 3 | page out | page in, when enabled |
+//! | Model | Decoded | `IN` with A7 high (`$BF`) | `IN` with A7 low (`$3F`) |
+//! |---|---|---|---|
+//! | 128 | A6 low; A5, A4 and A2 high | page in, or out when hidden | page out |
+//! | 3 | A6 low; A5 to A0 high | page out | page in, unless hidden |
 //!
-//! The Multiface 128 answers its page-in read with `$FF` or `$7F`: bit 7
-//! is bit 3 of the last `$7FFD` write, so its software can tell which
-//! screen the program was showing. The Multiface 3 answers every read with
-//! the low nibble of the last write to `$1FFD`, `$3FFD`, `$5FFD` or
-//! `$7FFD`, chosen by A13 and A14, over `$F0`. Those registers are
-//! write-only on the +3, and the Multiface 3 keeps its own copy so its
-//! software can restore the paging.
+//! The Multiface 128 drives only D7 of its page-in read. D7 is bit 3 of
+//! the last `$7FFD` write, so its software can tell which screen the
+//! program was showing. The crate returns the undriven bits as 1.
 //!
-//! Any `OUT` to the port re-arms the red button, which a press disables
-//! until then.
+//! While visible, the Multiface 3 answers every read with the low nibble
+//! of the last write to `$1FFD`, `$3FFD`, `$5FFD` or `$7FFD`, chosen by
+//! A13 and A14. Those registers are write-only on the +3, and the
+//! Multiface 3 keeps its own copy so its software can restore the paging.
+//! The undriven high nibble reads as 1s here too.
 //!
-//! # Stealth
+//! # The button
 //!
-//! Each model hides itself from software that probes for it. An `OUT`
-//! while paged in sets whether a later `IN` may page it in again: A7 high
-//! enables it, A7 low hides it. A hidden Multiface still answers its
-//! button, and paging in through the button enables it again. After a
-//! reset it starts hidden, so a program cannot find it until the button
-//! has been pressed once.
+//! A press sets a latch, which pulls `/NMI` and makes the interface
+//! visible. Any `OUT` to the port clears the latch, and a second press
+//! does nothing until then. While the latch is set, a fetch from the NMI
+//! vector pages the interface in. The Multiface 128 does not decode A0
+//! there, so `$0067` works too.
+//!
+//! The circuits hold `/NMI` low until the `OUT`. The Z80 acts only on the
+//! falling edge, so [`Multiface::nmi_asserted`] drops at the fetch.
+//!
+//! The Multiface 3 also copies bit 0 of `$1FFD`, the +3's all-RAM mode.
+//! While that is set, it neither pulls `/NMI` nor pages in: the program's
+//! own RAM is at `$0066`. A press made then takes effect when the mode
+//! ends.
+//!
+//! # Hiding
+//!
+//! An `OUT` with A7 low hides the interface, so software cannot page it
+//! in. Only the button shows it again. After a reset it starts hidden.
 //!
 //! # Sources
 //!
-//! The port decoding, the paging and the stealth rules follow Fuse's
-//! `peripherals/multiface.c` (GPL-2, used for facts only), which cites
-//! the Multiface 128 user guide for `IN A,($BF)` and `IN A,($3F)` and
-//! x128.speccy.cz for the Multiface 3's reversed sense. Fuse's paging
-//! trap at `$0066` sits before the opcode fetch in `z80/z80_ops.c`.
+//! Kio (<https://k1.spdns.de/Vintage/Sinclair/82/Peripherals/>) traced
+//! both circuits from the boards:
+//!
+//! - "control circuit (kio).png", the Multiface 128 with the 87.2 ROM.
+//! - "more equations.txt" and "gal.asm", the Multiface 3 (2015).
+//!
+//! Romantic Robot's Multiface 128 manual gives `IN A,(191)` to page in and
+//! `IN A,(63)` to page out, and says the interface starts switched off and
+//! that the button switches it on.
 
 use emu198x_bus_sinclair_zx_spectrum::{MemoryIntercept, Peripheral};
 
@@ -56,6 +71,9 @@ pub const MULTIFACE_MEMORY_BYTES: usize = 0x2000;
 
 /// The NMI vector, whose fetch pages a pressed Multiface in.
 const NMI_VECTOR: u16 = 0x0066;
+
+/// The Multiface 3's copy of `$1FFD` bit 0: the +3's all-RAM mode.
+const ALL_RAM: u8 = 0x01;
 
 /// Which Multiface is plugged in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -105,11 +123,11 @@ pub struct Multiface {
     rom: Vec<u8>,
     ram: Vec<u8>,
     paged: bool,
-    /// Whether an `IN` may page the interface in: Fuse's `J2`.
+    /// Whether an `IN` may page the interface in: visible, not hidden.
     enabled: bool,
-    /// Whether the red button works: the `/Q` output of Fuse's `IC8b`.
+    /// Whether the red button works: the button's latch is clear.
     button_armed: bool,
-    /// The button was pressed and the next fetch from `$0066` pages in.
+    /// The button was pressed and its NMI has not been taken yet.
     nmi_pending: bool,
     /// The last `$7FFD` write, for the Multiface 128's page-in read.
     last_7ffd: u8,
@@ -209,23 +227,31 @@ impl Multiface {
     /// Presses the red button. Returns `true` when the interface pulls
     /// `/NMI`, which the machine must then pulse on the CPU.
     ///
-    /// A press does nothing while the button is disarmed: from one press
-    /// until the Multiface software writes to the port.
+    /// A press does nothing from one press until the Multiface software
+    /// writes to the port. On a Multiface 3, a press in the +3's all-RAM
+    /// mode returns `false`, and [`Self::nmi_asserted`] rises when the mode
+    /// ends.
     pub fn press_button(&mut self) -> bool {
         if !self.attached || !self.button_armed {
             return false;
         }
         self.button_armed = false;
+        self.enabled = true;
         self.nmi_pending = true;
-        true
+        self.nmi_asserted()
     }
 
-    /// Whether the interface is holding `/NMI` low: from a press until the
+    /// Whether the interface is asking for an NMI: from a press until the
     /// fetch from `$0066` pages it in. The Z80 latches the falling edge,
     /// so the machine can feed this level straight to its NMI pin.
     #[must_use]
     pub const fn nmi_asserted(&self) -> bool {
-        self.nmi_pending
+        self.nmi_pending && !self.in_all_ram_mode()
+    }
+
+    /// Whether a Multiface 3 is held off by the +3's all-RAM mode.
+    const fn in_all_ram_mode(&self) -> bool {
+        matches!(self.model, MultifaceModel::Three) && self.paging[0] & ALL_RAM != 0
     }
 
     /// Watches an `OUT` the machine performed, whether or not the port is
@@ -253,35 +279,26 @@ impl Multiface {
         usize::from((port & 0x6000) >> 13)
     }
 
-    fn page_in(&mut self) {
-        self.paged = true;
-        self.enabled = true;
-    }
-
-    const fn claims(port: u16) -> bool {
-        port & 0x0072 == 0x0032
+    const fn claims(&self, port: u16) -> bool {
+        match self.model {
+            MultifaceModel::M128 => port & 0x0074 == 0x0034,
+            MultifaceModel::Three => port & 0x007F == 0x003F,
+        }
     }
 }
 
 impl Peripheral for Multiface {
     fn claims_port(&self, port: u16) -> bool {
-        self.attached && Self::claims(port)
+        self.attached && self.claims(port)
     }
 
     fn read(&mut self, port: u16) -> u8 {
         let a7 = port & 0x0080 != 0;
         match self.model {
             MultifaceModel::M128 => {
-                if !a7 {
-                    self.paged = false;
-                    0xFF
-                } else if self.enabled {
-                    self.page_in();
-                    if self.last_7ffd & 0x08 != 0 {
-                        0xFF
-                    } else {
-                        0x7F
-                    }
+                self.paged = a7 && self.enabled;
+                if self.paged && self.last_7ffd & 0x08 == 0 {
+                    0x7F
                 } else {
                     0xFF
                 }
@@ -290,7 +307,7 @@ impl Peripheral for Multiface {
                 if a7 {
                     self.paged = false;
                 } else if self.enabled {
-                    self.page_in();
+                    self.paged = true;
                 }
                 if self.enabled {
                     self.paging[Self::paging_index(port)] | 0xF0
@@ -302,16 +319,21 @@ impl Peripheral for Multiface {
     }
 
     fn write(&mut self, port: u16, _val: u8) {
-        if self.paged {
-            self.enabled = port & 0x0080 != 0;
+        if port & 0x0080 == 0 {
+            self.enabled = false;
         }
         self.button_armed = true;
+        self.nmi_pending = false;
     }
 
     fn on_m1(&mut self, addr: u16) {
-        if self.nmi_pending && addr == NMI_VECTOR {
+        let vector = match self.model {
+            MultifaceModel::M128 => addr & !1 == NMI_VECTOR,
+            MultifaceModel::Three => addr == NMI_VECTOR,
+        };
+        if vector && !self.button_armed && !self.in_all_ram_mode() {
             self.nmi_pending = false;
-            self.page_in();
+            self.paged = true;
         }
     }
 }
@@ -391,11 +413,19 @@ mod tests {
         let mf = attached(MultifaceModel::M128);
         assert!(mf.claims_port(0x00BF));
         assert!(mf.claims_port(0x003F));
-        assert!(mf.claims_port(0xFF33));
-        // A6 high, A5 low or A1 low is someone else's.
-        assert!(!mf.claims_port(0x00FF));
-        assert!(!mf.claims_port(0x001F));
-        assert!(!mf.claims_port(0x00BD));
+        assert!(mf.claims_port(0xFF34));
+        // A6 high, or A5, A4 or A2 low, is someone else's. $BB is the
+        // DISCiPLE's.
+        for port in [0x00FF, 0x001F, 0x002F, 0x00BB] {
+            assert!(!mf.claims_port(port), "{port:#06x}");
+        }
+
+        let mf = attached(MultifaceModel::Three);
+        assert!(mf.claims_port(0x7FBF));
+        assert!(mf.claims_port(0x1F3F));
+        for low in [0x007F, 0x001F, 0x002F, 0x0037, 0x003B, 0x003D, 0x003E] {
+            assert!(!mf.claims_port(low), "{low:#06x}");
+        }
     }
 
     #[test]
@@ -497,10 +527,10 @@ mod tests {
     #[test]
     fn a_multiface_3_reads_back_the_paging_registers() {
         let mut mf = attached(MultifaceModel::Three);
-        mf.observe_io_write(0x1FFD, 0x05);
+        mf.observe_io_write(0x1FFD, 0x04);
         mf.observe_io_write(0x7FFD, 0x17);
         freeze(&mut mf);
-        assert_eq!(mf.read(0x1F3F), 0xF5);
+        assert_eq!(mf.read(0x1F3F), 0xF4);
         assert_eq!(mf.read(0x7F3F), 0xF7);
         assert_eq!(mf.read(0x3F3F), 0xF0);
     }
@@ -522,32 +552,72 @@ mod tests {
     }
 
     #[test]
-    fn an_out_while_paged_hides_or_shows_it() {
-        let mut mf = attached(MultifaceModel::M128);
-        freeze(&mut mf);
-        mf.write(0x003F, 0);
-        assert!(!mf.is_enabled(), "A7 low hides it");
-        mf.read(0x003F);
-        mf.read(0x00BF);
-        assert!(
-            !mf.is_paged(),
-            "a hidden Multiface ignores the page-in read"
-        );
+    fn an_out_with_a7_low_hides_it_until_the_button() {
+        for (model, page_in, page_out) in [
+            (MultifaceModel::M128, 0x00BF, 0x003F),
+            (MultifaceModel::Three, 0x003F, 0x00BF),
+        ] {
+            for paged in [true, false] {
+                let mut mf = attached(model);
+                freeze(&mut mf);
+                if !paged {
+                    mf.read(page_out);
+                }
+                mf.write(0x003F, 0);
+                assert!(!mf.is_enabled(), "{model:?}, paged {paged}");
+                assert_eq!(mf.is_paged(), paged, "an OUT leaves the paging alone");
+                mf.write(0x00BF, 0);
+                assert!(!mf.is_enabled(), "an OUT never shows it again");
+                mf.read(page_out);
+                mf.read(page_in);
+                assert!(!mf.is_paged(), "a hidden Multiface cannot be paged in");
 
-        // The button still works, and paging in shows it again.
-        freeze(&mut mf);
-        assert!(mf.is_enabled());
-        mf.write(0x00BF, 0);
-        assert!(mf.is_enabled(), "A7 high keeps it visible");
+                assert!(mf.press_button());
+                assert!(mf.is_enabled(), "the button shows it");
+            }
+        }
     }
 
     #[test]
-    fn an_out_while_paged_out_leaves_stealth_alone() {
+    fn a_hidden_multiface_128_pages_out_on_either_read() {
+        let mut mf = attached(MultifaceModel::M128);
+        freeze(&mut mf);
+        mf.write(0x003F, 0);
+        assert!(mf.is_paged());
+        assert_eq!(mf.read(0x00BF), 0xFF);
+        assert!(!mf.is_paged());
+    }
+
+    #[test]
+    fn the_vector_pages_in_until_the_latch_is_cleared() {
         let mut mf = attached(MultifaceModel::M128);
         freeze(&mut mf);
         mf.read(0x003F);
-        mf.write(0x003F, 0);
-        assert!(mf.is_enabled());
+        mf.on_m1(0x0067);
+        assert!(mf.is_paged(), "the Multiface 128 does not decode A0");
+        mf.read(0x003F);
+        mf.write(0x00BF, 0);
+        mf.on_m1(NMI_VECTOR);
+        assert!(!mf.is_paged(), "the OUT cleared the latch");
+
+        let mut mf = attached(MultifaceModel::Three);
+        assert!(mf.press_button());
+        mf.on_m1(0x0067);
+        assert!(!mf.is_paged(), "the Multiface 3 decodes A0");
+    }
+
+    #[test]
+    fn a_multiface_3_waits_for_all_ram_mode_to_end() {
+        let mut mf = attached(MultifaceModel::Three);
+        mf.observe_io_write(0x1FFD, 0x01);
+        assert!(!mf.press_button());
+        assert!(!mf.nmi_asserted());
+        mf.on_m1(NMI_VECTOR);
+        assert!(!mf.is_paged());
+        mf.observe_io_write(0x1FFD, 0x00);
+        assert!(mf.nmi_asserted(), "the press takes effect now");
+        mf.on_m1(NMI_VECTOR);
+        assert!(mf.is_paged());
     }
 
     #[test]
