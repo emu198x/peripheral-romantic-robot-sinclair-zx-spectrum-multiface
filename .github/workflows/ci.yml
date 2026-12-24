@@ -19,8 +19,9 @@ jobs:
   # (stevehill1981/198x-workflows).
   rust:
     name: Rust
-    uses: stevehill1981/198x-workflows/.github/workflows/rust-ci.yml@v1
+    uses: stevehill1981/198x-workflows/.github/workflows/rust-ci.yml@fix/long-windows-paths
     with:
+      platform-build: true
       # Ratchet up as tests grow; never down. Corpus tests are ignored here
       # and run nightly, so this measures the unit and fixture-free tests.
       coverage-floor: 96
