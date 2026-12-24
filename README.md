@@ -40,9 +40,8 @@ A machine that owns one calls its hooks from its own bus handler. The crate
 depends on no machine.
 
 It covers two models: the Multiface 128, for the 48K, 128K and grey +2, and the
-Multiface 3, for the +2A, +2B and +3. The source does not distinguish hardware
-revisions within a model, and I have not checked whether any behaves
-differently.
+Multiface 3, for the +2A, +2B and +3. The Multiface 128 is the later board, with
+the 87.2 ROM. The earlier 87.1 ROMs use different ports, so they won't work here.
 
 ## Using it
 
@@ -69,20 +68,18 @@ is on docs.rs.
 
 The tests are unit tests in
 [`src/lib.rs`](https://github.com/emu198x/peripheral-romantic-robot-sinclair-zx-spectrum-multiface/blob/main/crates/emu198x-peripheral-romantic-robot-sinclair-zx-spectrum-multiface/src/lib.rs).
-They use a stand-in ROM whose bytes are the low byte of their address, and
-they name no outside source. The source's header comment records where the
-rules came from: the port decoding, the paging and the stealth rules follow
-Fuse's `peripherals/multiface.c`, which cites the Multiface 128 user guide
-for `IN A,($BF)` and `IN A,($3F)` and x128.speccy.cz for the Multiface 3's
-reversed sense.
+They use a stand-in ROM whose bytes are the low byte of their address.
 
 | Area | Checked against |
 |---|---|
-| Port decoding, paging and stealth | Rules taken from Fuse; the tests assert them and name no other source |
-| Multiface 128 page-in read and `$7FFD` copy | The crate's own behaviour; no outside source named |
-| Multiface 3 paging copies | The crate's own behaviour; no outside source named |
-| Button arming and `/NMI` | The crate's own behaviour; no outside source named |
-| ROM size check, reset | The crate's own behaviour; no outside source named |
+| Multiface 128 ports, paging, hiding, button and page-in read | "control circuit (kio).png", a [circuit traced from the board by Kio](https://k1.spdns.de/Vintage/Sinclair/82/Peripherals/). Romantic Robot's manual gives the same two `IN` ports, and says the interface starts off and the button turns it on |
+| Multiface 3 ports, paging, hiding, button, all-RAM mode and paging copies | Kio's "more equations.txt" (2015) and "gal.asm", from the same site |
+| ROM size check | The crate's own behaviour |
+
+On 24 December 2026 I also ran Romantic Robot's own ROMs, two for each model, on
+the 128K and +3. The menu opened, "o" switched the interface off, and "r"
+returned to the Spectrum. The ROMs aren't mine to publish, so that isn't an
+automatic test.
 
 No test here compares the crate with a real Multiface.
 
@@ -100,14 +97,16 @@ No accuracy bugs are open against this crate.
 
 These are places where I don't know that the crate is right.
 
-- **The rules come from an emulator, not from hardware.** The port decoding,
-  paging and stealth behaviour follow Fuse. Fuse in turn cites the Multiface
-  128 user guide and a web page for the Multiface 3. I have no measurement from
-  a real Multiface to check any of it.
+- **Each circuit was traced by one person.** I have no second trace, and no
+  measurement from a real Multiface.
+- **Bits the interface doesn't drive.** They read as 1 here. On a real Spectrum
+  they would show whatever was left on the bus.
 
 ## Not modelled
 
-Nothing is recorded as deliberately left out.
+- The Multiface One, and the earlier Multiface 128 with an 87.1 ROM.
+- `/NMI` staying low until the software's `OUT`. The Z80 acts only on the falling
+  edge, so the crate releases it at the NMI fetch.
 
 ## Reporting a difference from real hardware
 
